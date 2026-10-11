@@ -5,9 +5,13 @@
   "type": "module",
   "description": "MiniMax H3 Agent — 画布 + 节点式视频生成工作流 WebUI",
   "engines": {
-    "node": ">=22.6"
+    "node": ">=22.18"
   },
   "scripts": {
+    "start": "node scripts/start.mjs",
+    "start:mock": "node scripts/start.mjs --mock",
+    "stop": "node scripts/start.mjs --stop",
+    "status": "node scripts/start.mjs --status",
     "dev": "concurrently -k -n web,api -c cyan,magenta \"pnpm -C apps/web dev\" \"pnpm -C apps/server dev\"",
     "dev:mock": "concurrently -k -n web,api -c cyan,magenta \"pnpm -C apps/web dev\" \"cross-env MOCK_H3=1 POLL_INTERVAL_MS=1200 node apps/server/src/bin.ts\"",
     "dev:web": "pnpm -C apps/web dev",

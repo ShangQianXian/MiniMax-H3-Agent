@@ -10,36 +10,53 @@
 
 ## 快速开始
 
-### 方式一：一键启动（推荐）
+### 方式一：启动控制窗口（Windows 推荐）
 
-**Windows 直接双击 `启动.cmd`** 就行。它会自动完成全部准备工作：
+双击 **`启动.vbs`**，会打开一个无需安装的控制窗口，自动启动服务并打开浏览器。需要 Node.js 22.18+（推荐 24）；首次缺少项目依赖时还需要 pnpm。
+
+- **启动 / 打开界面 / 停止 / 重启 / 查看日志**都在窗口中完成，无需一直开着命令行。
+- 控制窗口沿用工作区的深灰背景、淡紫品牌标识、浅色主按钮和圆角控件。
+- 控制窗口沿用工作区的深灰背景、淡紫品牌标识、浅色主按钮和圆角控件。
+- 关闭控制窗口会停止本项目的前后端；最小化窗口可以继续运行。只关闭浏览器不会停止服务。
+- 重复打开会回到已有控制窗口；重复运行启动命令也会复用现有服务。
+- 勾选「模拟模式」后启动，不调用真实接口、不消耗额度。这个选项仅在本次运行强制生效，不覆盖已保存的模式；切换时先停止。
+- 项目、设置、素材仍保存在原来的 `data/`。停止前请确认画布已保存；远端正在生成的任务不会被取消，下次启动会恢复查询。
+- 窗口日志保存在 `data/launcher.log`，超过 5 MB 时下次启动保留上一份为 `launcher.log.previous`。
+
+如果系统禁用了 VBScript，可以在 PowerShell 中运行：
+
+```powershell
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\scripts\launcher.ps1
+```
+
+### 方式二：命令行启动（开发）
+
+执行 `node scripts/start.mjs`，启动器会自动完成：
 
 ```
 ✓ 检查 Node 版本
 ✓ 缺依赖就自动 pnpm install（fresh clone 直接双击也能跑）
 ✓ 没有 .env 就从 .env.example 生成一份
 ✓ 端口被占用就自动往后找空闲端口
-✓ 同时拉起后端与前端，等后端健康检查通过
+✓ 同时拉起后端与前端，等界面和代理健康检查全部通过
 ✓ 自动打开浏览器
 ```
 
-**停止**：在启动窗口按 `Ctrl+C` 即可（会把两个服务干净地收掉）。
-如果窗口被强行关闭，双击 `停止.cmd` 清理残留进程。
+**停止**：按 `Ctrl+C` 或执行 `node scripts/start.mjs --stop`。两种方式都会等待本次前后端退出，释放端口。关闭命令行窗口或启动器意外退出时，子进程守护器也会清理本次服务。停止操作通过当前项目的控制通道完成，不会按端口号或过期 PID 结束其他程序。
 
-想先看看界面而不消耗额度：双击 **`启动-模拟模式.cmd`**。
-
-命令行等价写法与更多选项：
+更多命令行选项：
 
 ```bash
 node scripts/start.mjs              # 正常启动
 node scripts/start.mjs --mock       # 模拟模式，不调用真实接口
 node scripts/start.mjs --stop       # 停止上次启动的服务
+node scripts/start.mjs --status     # 查看状态和地址
 node scripts/start.mjs --fresh      # 重新探测端口（忽略上次记住的）
 node scripts/start.mjs --no-open    # 不自动开浏览器
 node scripts/start.mjs --help       # 全部选项
 ```
 
-### 方式二：手动分步
+### 方式三：手动分步（开发）
 
 ```bash
 # 1. 安装依赖（store 已固定在仓库内的 .pnpm-store，避免全局缓存不可写）
@@ -72,6 +89,8 @@ MOCK 模式会回放一套符合接口契约的响应（含真实的 160 字节 
 | 命令 | 说明 |
 | :--- | :--- |
 | `node scripts/start.mjs` | 一键启动（带环境检查、自动装依赖、端口探测、自动开浏览器） |
+| `pnpm start` / `pnpm start:mock` | 正常 / 模拟模式启动 |
+| `pnpm stop` / `pnpm status` | 安全停止 / 查看运行状态 |
 | `pnpm dev` | 前端 + 后端一起启动（开发者用的简易版） |
 | `pnpm dev:mock` | 同上，但后端跑在 MOCK 模式 |
 | `pnpm dev:web` / `pnpm dev:server` | 单独启动 |
@@ -84,10 +103,12 @@ MOCK 模式会回放一套符合接口契约的响应（含真实的 160 字节 
 ## 目录结构
 
 ```
-启动.cmd                  # 一键启动（Windows 双击）
-启动-模拟模式.cmd          # 一键启动 + MOCK 模式
-停止.cmd                  # 清理残留进程
+启动.vbs                  # 无命令行窗口的启动管理入口（推荐）
 scripts/
+  launcher.ps1            # Windows 控制窗口
+  launcher-theme.cs       # 与 Web 工作区一致的原生控件主题
+  launcher-theme.cs       # 与 Web 工作区一致的原生控件主题
+  service-runner.mjs      # 进程守护：启动器意外退出时清理所属服务
   start.mjs               # 启动器本体（跨平台，node scripts/start.mjs）
   start.test.mjs          # 启动器集成测试
 
@@ -246,7 +267,7 @@ apps/web/src/             # 前端
 - 仅支持查询最近 **7 天**内的任务，超出窗口的记录只能看本地缓存
 - `running` 与 `cancelled` 状态的任务**无法取消或删除**，这是接口的硬限制，界面会禁用对应按钮
 - v1 不暴露 `callback_url`（本地不可达），不做 H3 之外的 MiniMax 能力（语音 / 图像 / 音乐）
-- 端口号可在 `.env` 里改（`PORT`），前端 Vite 代理目标在 `apps/web/vite.config.ts`
+- 启动器端口用 `--api-port` / `--web-port` 指定，冲突时自动避让；手动启动后端时可通过 `.env` 的 `PORT` 配置
 
 ---
 

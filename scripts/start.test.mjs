@@ -1,201 +1,186 @@
-/**
- * 一键启动器的集成测试。
- *
- * 覆盖三件事：
- *   1. --help 能打印用法并正常退出
- *   2. 指定端口启动后，前端与后端都真的可访问，且前端代理指向后端
- *   3. 收掉启动器后端口能被释放（不留孤儿进程）
- *
- * 测试用的是高位端口（默认 55000 起），不会和用户开着的 5173/8787 打架。
- */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { createServer } from 'node:net';
+import { createServer, createConnection } from 'node:net';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const START_SCRIPT = join(ROOT, 'scripts', 'start.mjs');
-const RUNTIME_FILE = join(ROOT, 'data', 'dev-runtime.json');
-
-const API_PORT = 55187;
-const WEB_PORT = 55173;
-
-function isPortFree(port) {
-  return new Promise((resolvePromise) => {
+const ROOT = resolve(import.meta.dirname, '..');
+const SCRIPT = join(ROOT, 'scripts/start.mjs');
+const temp = mkdtempSync(join(tmpdir(), 'h3-launcher-test-'));
+const runtimeDir = join(temp, 'runtime');
+mkdirSync(runtimeDir);
+const runtimeFile = join(runtimeDir, 'dev-runtime.json');
+const env = { ...process.env, H3_RUNTIME_DIR: runtimeDir, DATA_DIR: join(temp, 'data'), MINIMAX_API_KEY: '', MINIMAX_BASE_URL: 'http://127.0.0.1:1' };
+const output = [];
+const launchers = [];
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+function cli(...args) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, env, encoding: 'utf8', timeout: 20_000, windowsHide: true });
+}
+function launch(...args) {
+  const child = spawn(process.execPath, [SCRIPT, '--no-open', '--no-install', '--mock', ...args],
+    { cwd: ROOT, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', (data) => output.push(data.toString()));
+  launchers.push(child);
+  return child;
+}
+function snapshot() { try { return JSON.parse(readFileSync(runtimeFile, 'utf8')); } catch { return {}; } }
+async function until(predicate, timeout = 20_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) { if (await predicate()) return; await delay(100); }
+  throw new Error(`Timed out\n${output.join('')}`);
+}
+async function available(port) {
+  return new Promise((r) => {
     const server = createServer();
-    server.unref();
-    server.once('error', () => resolvePromise(false));
-    server.listen({ port, host: '127.0.0.1' }, () => server.close(() => resolvePromise(true)));
+    server.on('error', () => r(false));
+    server.listen(port, '127.0.0.1', () => server.close(() => r(true)));
   });
 }
-
-async function waitFor(url, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
-      if (response.ok) return response;
-    } catch {
-      // 还没起来
-    }
-    await new Promise((r) => setTimeout(r, 400));
-  }
-  return null;
+async function randomPort() {
+  const server = createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  await new Promise((r) => server.close(r));
+  return port;
 }
 
-function killTree(pid) {
-  if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
-  } else {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      // 已经没了
-    }
-  }
-}
+afterAll(async () => {
+  cli('--stop');
+  for (const child of launchers) if (child.exitCode === null && child.signalCode === null) child.kill();
+  await delay(4500);
+  // Delete only the exact temporary test directory created above.
+  if (resolve(temp).startsWith(resolve(tmpdir()) + '\\h3-launcher-test-') ||
+      resolve(temp).startsWith(resolve(tmpdir()) + '/h3-launcher-test-')) rmSync(temp, { recursive: true, force: true });
+});
 
-describe('--help', () => {
-  it('打印用法后以 0 退出', () => {
-    const result = spawnSync(process.execPath, [START_SCRIPT, '--help'], { cwd: ROOT, encoding: 'utf8' });
+describe('入口与安全停止', () => {
+  it('帮助包含控制窗口及命令行选项', () => {
+    const result = cli('--help');
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain('一键启动');
-    expect(result.stdout).toContain('--mock');
-    expect(result.stdout).toContain('--stop');
-    expect(result.stdout).toContain('--no-open');
-    expect(result.stdout).toContain('启动.cmd');
+    for (const word of ['启动.vbs', '--stop', '--status', '--mock', '--no-open']) expect(result.stdout).toContain(word);
   });
-});
-
-/**
- * 批处理文件的硬性要求（踩过坑，必须钉死）：
- *
- *  1. 换行必须是 CRLF。cmd.exe 解析不了 LF，双击后会一闪而过并报
- *     "The syntax of the command is incorrect."。
- *  2. 内容必须是纯 ASCII。cmd.exe 默认跑在 GBK 代码页，UTF-8 的中文会变乱码；
- *     所有中文都交给 Node 输出（Node 写 UTF-8 到控制台是正常的）。
- */
-describe('Windows 批处理文件的硬性要求', () => {
-  const cmdFiles = ['启动.cmd', '启动-模拟模式.cmd', '停止.cmd'];
-
-  it.each(cmdFiles)('%s 使用 CRLF 换行', (name) => {
-    const path = join(ROOT, name);
-    expect(existsSync(path), `${name} 应该存在`).toBe(true);
-    const bytes = readFileSync(path);
-    const text = bytes.toString('utf8');
-    expect(text.includes('\r\n'), `${name} 必须含 CRLF`).toBe(true);
-    // 不能有「落单的 LF」：把 CRLF 去掉后不应再有 \n
-    expect(text.replace(/\r\n/g, '').includes('\n'), `${name} 不能有落单的 LF`).toBe(false);
-  });
-
-  it.each(cmdFiles)('%s 只包含 ASCII 字符', (name) => {
-    const text = readFileSync(join(ROOT, name), 'utf8');
-    const offenders = [...text].filter((ch) => ch.charCodeAt(0) > 127);
-    expect(offenders, `${name} 含有非 ASCII 字符：${offenders.slice(0, 5).join('')}`).toHaveLength(0);
-  });
-
-  it.each(cmdFiles)('%s 以 @echo off 开头并调用了启动器', (name) => {
-    const text = readFileSync(join(ROOT, name), 'utf8');
-    expect(text.startsWith('@echo off')).toBe(true);
-    expect(text).toContain('scripts\\start.mjs');
-  });
-});
-
-describe('--stop', () => {
-  it('没有运行时记录时给出可读提示，不报错崩溃', () => {
-    const backup = existsSync(RUNTIME_FILE) ? readFileSync(RUNTIME_FILE, 'utf8') : null;
-    if (backup !== null) rmSync(RUNTIME_FILE, { force: true });
+  it('过期端口/PID 记录不会结束不属于启动器的服务', async () => {
+    const unrelated = createServer();
+    await new Promise((r) => unrelated.listen(0, '127.0.0.1', r));
     try {
-      const result = spawnSync(process.execPath, [START_SCRIPT, '--stop'], { cwd: ROOT, encoding: 'utf8' });
+      const port = unrelated.address().port;
+      writeFileSync(runtimeFile, JSON.stringify({ pid: process.pid, apiPort: port, webPort: port }));
+      const result = cli('--stop');
       expect(result.status).toBe(0);
-      expect(result.stdout).toContain('停止服务');
-      expect(result.stdout).toContain('没有找到运行时记录');
-    } finally {
-      if (backup !== null) writeFileSync(RUNTIME_FILE, backup);
-    }
+      expect(result.stdout).toContain('旧记录不会用于结束其他程序');
+      expect(await available(port)).toBe(false);
+    } finally { await new Promise((r) => unrelated.close(r)); }
+  });
+  it('非法端口在创建服务前报错', () => {
+    const result = cli('--no-open', '--api-port', 'nope');
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain('1024–65535');
+    expect(snapshot().state).toBe('failed');
   });
 });
 
-describe('完整启动与退出', () => {
-  let launcher = null;
-  let launcherPid = null;
-  const output = [];
-
+describe('完整生命周期', () => {
+  let launcher;
+  let state;
   beforeAll(async () => {
-    // 端口被占就先跳过这一组，避免误报
-    expect(await isPortFree(API_PORT), `端口 ${API_PORT} 应空闲`).toBe(true);
-    expect(await isPortFree(WEB_PORT), `端口 ${WEB_PORT} 应空闲`).toBe(true);
-
-    launcher = spawn(
-      process.execPath,
-      [START_SCRIPT, '--no-open', '--fresh', '--api-port', String(API_PORT), '--web-port', String(WEB_PORT)],
-      { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    launcherPid = launcher.pid;
-    launcher.stdout.setEncoding('utf8');
-    launcher.stderr.setEncoding('utf8');
-    launcher.stdout.on('data', (chunk) => output.push(chunk));
-    launcher.stderr.on('data', (chunk) => output.push(chunk));
-
-    // 等后端健康检查通过
-    await waitFor(`http://127.0.0.1:${WEB_PORT}/api/health`, 60_000);
-  }, 90_000);
-
-  afterAll(() => {
-    if (launcherPid) killTree(launcherPid);
-    if (existsSync(RUNTIME_FILE)) rmSync(RUNTIME_FILE, { force: true });
+    const apiPort = await randomPort();
+    const webPort = await randomPort();
+    launcher = launch('--fresh', '--api-port', String(apiPort), '--web-port', String(webPort));
+    await until(() => snapshot().state === 'ready', 60_000);
+    state = snapshot();
   });
-
-  it('前端与后端都监听在 127.0.0.1 上（不是只绑 IPv6）', async () => {
-    const web = await fetch(`http://127.0.0.1:${WEB_PORT}/`, { signal: AbortSignal.timeout(5000) });
-    expect(web.status).toBe(200);
-
-    const api = await fetch(`http://127.0.0.1:${API_PORT}/api/health`, { signal: AbortSignal.timeout(5000) });
-    expect(api.status).toBe(200);
-    const health = await api.json();
-    expect(health.ok).toBe(true);
+  it('界面、后端、代理全部就绪后才标记 ready', async () => {
+    const [web, api, proxy] = await Promise.all([
+      fetch(state.url), fetch(`http://127.0.0.1:${state.apiPort}/api/health`), fetch(`${state.url}/api/health`),
+    ]);
+    expect(await web.text()).toContain('<div id="root">');
+    expect((await api.json()).ok).toBe(true);
+    expect(await proxy.json()).toMatchObject({ ok: true, mock: true });
+    expect(state.pid).toBe(launcher.pid);
   });
-
-  it('前端首页返回的是真正的应用（不是 404 也不是目录列表）', async () => {
-    const response = await fetch(`http://127.0.0.1:${WEB_PORT}/`, { signal: AbortSignal.timeout(5000) });
-    const html = await response.text();
-    expect(html).toContain('<div id="root">');
-    expect(html).toContain('/src/main.tsx');
+  it('重复启动复用服务，不能覆盖运行记录或切换模式', () => {
+    const result = cli('--no-open');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('复用现有进程');
+    expect(snapshot().pid).toBe(state.pid);
+    expect(snapshot().token).toBe(state.token);
+    expect(JSON.parse(cli('--status', '--json').stdout)).toMatchObject({ state: 'ready', mock: true });
+    expect(cli('--status', '--json').stdout).not.toContain(state.token);
   });
-
-  it('前端代理把 /api 转给了后端', async () => {
-    const response = await fetch(`http://127.0.0.1:${WEB_PORT}/api/health`, { signal: AbortSignal.timeout(5000) });
-    expect(response.status).toBe(200);
-    const health = await response.json();
-    // 能有 counts 字段说明确实是后端响应的，不是前端兜底
-    expect(health).toHaveProperty('counts');
-    expect(health).toHaveProperty('mock');
+  it('控制命令必须携带本次启动令牌', async () => {
+    const key = createHash('sha256').update(ROOT.toLowerCase() + runtimeDir.toLowerCase()).digest('hex').slice(0, 24);
+    const pipe = process.platform === 'win32' ? `\\\\.\\pipe\\minimax-h3-${key}` : join(tmpdir(), `minimax-h3-${key}.sock`);
+    const response = await new Promise((r, reject) => {
+      const socket = createConnection(pipe);
+      socket.on('error', reject);
+      socket.on('connect', () => socket.write('{"command":"stop","token":"wrong"}\n'));
+      socket.on('data', (data) => { socket.destroy(); r(JSON.parse(data.toString())); });
+    });
+    expect(response.ok).toBe(false);
+    expect(snapshot().state).toBe('ready');
   });
-
-  it('运行时文件记录了本次启动的真实端口', () => {
-    expect(existsSync(RUNTIME_FILE)).toBe(true);
-    const runtime = JSON.parse(readFileSync(RUNTIME_FILE, 'utf8'));
-    expect(runtime.apiPort).toBe(API_PORT);
-    expect(runtime.webPort).toBe(WEB_PORT);
-    expect(runtime.pid).toBe(launcherPid);
+  it('停止命令等待前后端退出，并允许重复停止', async () => {
+    const result = cli('--stop');
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    await until(() => launcher.exitCode !== null);
+    expect(snapshot().state).toBe('stopped');
+    expect(await available(state.webPort)).toBe(true);
+    expect(await available(state.apiPort)).toBe(true);
+    expect(cli('--stop').status).toBe(0);
   });
-
-  it('输出里给出了 WebUI 地址', () => {
-    const text = output.join('');
-    expect(text).toContain(`http://127.0.0.1:${WEB_PORT}`);
-    expect(text).toContain('Node v');
+  it('重启保留数据与上次端口，模拟模式不修改保存的设置', async () => {
+    const restarted = launch();
+    await until(() => snapshot().state === 'ready');
+    expect(snapshot()).toMatchObject({ apiPort: state.apiPort, webPort: state.webPort });
+    expect(snapshot().pid).toBe(restarted.pid);
+    const settings = await (await fetch(`${state.url}/api/settings`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mock: false }),
+    })).json();
+    expect(settings.mock).toBe(true); // --mock overrides the saved false value only for this run.
+    cli('--stop');
+    const normal = spawn(process.execPath, [SCRIPT, '--no-open', '--no-install'], { cwd: ROOT, env, stdio: 'ignore', windowsHide: true });
+    launchers.push(normal);
+    await until(() => snapshot().state === 'ready');
+    try {
+      expect((await (await fetch(`${state.url}/api/health`)).json()).mock).toBe(false);
+      expect((await (await fetch(`${state.url}/api/projects`)).json()).items.length).toBeGreaterThan(0);
+    } finally { cli('--stop'); }
   });
-
-  it('收掉启动器后端口被释放，不留孤儿进程', async () => {
-    killTree(launcherPid);
-    launcherPid = null;
-    // 给 taskkill 一点时间
-    await new Promise((r) => setTimeout(r, 2500));
-
-    // 端口应能被重新监听
-    expect(await isPortFree(WEB_PORT), `端口 ${WEB_PORT} 应已释放`).toBe(true);
-    expect(await isPortFree(API_PORT), `端口 ${API_PORT} 应已释放`).toBe(true);
-  }, 20_000);
+  it('只强制结束启动器，守护进程也会释放前后端端口', async () => {
+    const killed = launch();
+    await until(() => snapshot().state === 'ready' && snapshot().pid === killed.pid);
+    killed.kill('SIGKILL'); // Deliberately NOT taskkill /T: guardians must detect the broken IPC.
+    await until(async () => await available(state.apiPort) && await available(state.webPort), 15_000);
+    expect(JSON.parse(cli('--status', '--json').stdout).state).toBe('stopped');
+  });
+  it('控制窗口被强制关闭时，服务跟随退出', async () => {
+    const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+    launchers.push(owner);
+    try {
+      const supervised = launch('--parent-pid', String(owner.pid));
+      await until(() => snapshot().state === 'ready' && snapshot().pid === supervised.pid);
+      owner.kill();
+      await until(() => snapshot().state === 'stopped', 15_000);
+      expect(await available(snapshot().apiPort)).toBe(true);
+      expect(await available(snapshot().webPort)).toBe(true);
+    } finally { owner.kill(); cli('--stop'); }
+  });
+  it('端口被占用时另选端口，同一端口参数不会造成冲突', async () => {
+    const unrelated = createServer();
+    await new Promise((r) => unrelated.listen(0, '127.0.0.1', r));
+    const occupied = unrelated.address().port;
+    try {
+      launch('--api-port', String(occupied), '--web-port', String(occupied));
+      await until(() => snapshot().state === 'ready' && snapshot().apiPort !== state.apiPort);
+      const running = snapshot();
+      expect(running.apiPort).not.toBe(occupied);
+      expect(running.webPort).not.toBe(occupied);
+      expect(running.apiPort).not.toBe(running.webPort);
+      expect(cli('--stop').status).toBe(0);
+      expect(await available(occupied)).toBe(false);
+    } finally { await new Promise((r) => unrelated.close(r)); }
+  });
 });

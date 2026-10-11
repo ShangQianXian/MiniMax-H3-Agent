@@ -11,7 +11,7 @@ const app = createApp(ctx);
 
 const resumed = ctx.poller.resumePending();
 
-app.listen(ctx.config.port, ctx.config.host, () => {
+const server = app.listen(ctx.config.port, ctx.config.host, () => {
   const lines = [
     '',
     '  MiniMax H3 Agent · 后端已启动',
@@ -27,12 +27,19 @@ app.listen(ctx.config.port, ctx.config.host, () => {
   process.stdout.write(`${lines.join('\n')}\n`);
 });
 
+let stopping = false;
 const shutdown = (signal: string) => {
+  if (stopping) return;
+  stopping = true;
   process.stdout.write(`\n[api] 收到 ${signal}，正在停止轮询器...\n`);
   ctx.poller.stop();
-  ctx.db.close();
-  process.exit(0);
+  const finish = () => { ctx.db.close(); process.exit(0); };
+  server.close(finish);
+  setTimeout(() => { server.closeAllConnections(); finish(); }, 3000).unref();
 };
 
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('message', (message: unknown) => {
+  if ((message as { command?: string })?.command === 'shutdown') shutdown('launcher');
+});

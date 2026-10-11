@@ -43,7 +43,7 @@ export function createContext(overrides: Partial<AppConfig> = {}): AppContext {
     return {
       baseUrl: settings.get('base_url') ?? config.baseUrl,
       apiKey: storedKey && storedKey.trim() !== '' ? storedKey : config.apiKey,
-      mock: mockSetting === null ? config.mock : mockSetting === '1',
+      mock: process.env.H3_FORCE_MOCK === '1' || (mockSetting === null ? config.mock : mockSetting === '1'),
     };
   };
 
