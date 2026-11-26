@@ -4,7 +4,7 @@ import { api, type ProjectRecord, type WorkflowRecord } from '../api/client.ts';
 import { useGraph } from './graph.ts';
 
 vi.mock('../api/client.ts', () => ({ api: {
-  saveWorkflow: vi.fn(), getWorkflow: vi.fn(), listWorkflows: vi.fn(), listProjects: vi.fn(),
+  saveWorkflow: vi.fn(), getWorkflow: vi.fn(), listWorkflows: vi.fn(), listProjects: vi.fn(), listSkills: vi.fn(),
   createProject: vi.fn(), updateProject: vi.fn(), deleteProject: vi.fn(),
   createWorkflow: vi.fn(), renameWorkflow: vi.fn(), deleteWorkflow: vi.fn(),
 } }));
@@ -25,6 +25,20 @@ beforeEach(async () => {
 });
 
 describe('项目与工作流管理', () => {
+  it('并发启动只加载一次工作流，失败后可以重新启动', async () => {
+    vi.clearAllMocks();
+    vi.mocked(api.listProjects).mockRejectedValueOnce(new Error('暂时不可用')).mockResolvedValue({ items: [project('p1')] });
+    vi.mocked(api.listSkills).mockResolvedValue({ items: [] });
+    const { bootstrap } = useGraph.getState();
+    await Promise.all([bootstrap(), bootstrap()]);
+    expect(useGraph.getState().loadError).toBe('暂时不可用');
+    expect(api.listProjects).toHaveBeenCalledTimes(1);
+    await Promise.all([bootstrap(), bootstrap()]);
+    expect(useGraph.getState()).toMatchObject({ activeWorkflowId: 'w1', loadError: null });
+    expect(api.listWorkflows).toHaveBeenCalledTimes(1);
+    expect(api.getWorkflow).not.toHaveBeenCalled();
+  });
+
   it('新建项目同步替换工作流列表与当前画布', async () => {
     vi.mocked(api.createProject).mockResolvedValue({ project: project('p2'), workflow: records[2]! });
     vi.mocked(api.listProjects).mockResolvedValue({ items: [project('p1'), project('p2')] });

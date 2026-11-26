@@ -209,22 +209,21 @@ const lastSavedSignature = new Map<string, string>();
 let saveQueue: Promise<void> = Promise.resolve();
 
 export const useGraph = create<GraphState>((rawSet, get) => {
-  /**
-   * 包一层 set：任何图谱变更后自动重算内容签名。
-   * 用 get() 重新取值，因此写入顺序无关，也不会漏掉任何一条变更路径。
-   */
-  const set: typeof rawSet = (partial, replace) => {
-    rawSet(partial as never, replace as never);
-    const { nodes, edges } = get();
-    rawSet({ graphSignature: graphSignature(nodes, edges) } as never);
-  };
+  // 加载状态、项目列表等变化无需重新序列化含有内嵌媒体的节点参数。
+  const set = (partial: Partial<GraphState> | ((state: GraphState) => Partial<GraphState>)) =>
+    rawSet((state) => {
+      const patch = typeof partial === 'function' ? partial(state) : partial;
+      const nodes = patch.nodes ?? state.nodes;
+      const edges = patch.edges ?? state.edges;
+      if (nodes === state.nodes && edges === state.edges) return patch;
+      return { ...patch, graphSignature: graphSignature(nodes, edges) };
+    });
 
   const clearWorkflow = () => set({
     activeWorkflowId: null, workflowName: '未命名工作流', nodes: [], edges: [],
     past: [], future: [], selectedNodeId: null, issues: [], savedAt: null, loadError: null,
   });
-  const loadWorkflow = async (workflowId: string) => {
-    const { workflow } = await api.getWorkflow(workflowId);
+  const applyWorkflow = (workflow: WorkflowRecord) => {
     const loadedNodes = workflow.graph.nodes.map((n) => ({
       id: n.id,
       type: n.kind,
@@ -262,9 +261,13 @@ export const useGraph = create<GraphState>((rawSet, get) => {
       savedAt: workflow.updatedAt * 1000,
     });
   };
+  const loadWorkflow = async (workflowId: string) => {
+    const { workflow } = await api.getWorkflow(workflowId);
+    applyWorkflow(workflow);
+  };
   const loadProject = async (projectId: string) => {
     const { items: workflows } = await api.listWorkflows(projectId);
-    if (workflows[0]) await loadWorkflow(workflows[0].id);
+    if (workflows[0]) applyWorkflow(workflows[0]);
     else clearWorkflow();
     set({ activeProjectId: projectId, workflows });
   };
@@ -289,6 +292,17 @@ export const useGraph = create<GraphState>((rawSet, get) => {
   const refreshWorkflowCount = () => set((state) => ({
     projects: state.projects.map((p) => p.id === state.activeProjectId ? { ...p, workflowCount: state.workflows.length } : p),
   }));
+
+  let bootstrapRequest: Promise<void> | undefined;
+  async function loadWorkspace() {
+    try {
+      const [{ items: projects }, { items: skills }] = await Promise.all([api.listProjects(), api.listSkills()]);
+      set({ projects, skills, loadError: null });
+      if (projects[0]) await get().selectProject(projects[0].id);
+    } catch (error) {
+      set({ loadError: (error as Error).message });
+    }
+  }
 
   return {
   projects: [],
@@ -555,21 +569,7 @@ export const useGraph = create<GraphState>((rawSet, get) => {
 
   /* ─────────────  工作流  ───────────── */
 
-  bootstrap: async () => {
-    try {
-      const [{ items: projects }, { items: skills }] = await Promise.all([
-        api.listProjects(),
-        api.listSkills(),
-      ]);
-      set({ projects, skills, loadError: null });
-      const first = projects[0];
-      if (first) {
-        await get().selectProject(first.id);
-      }
-    } catch (error) {
-      set({ loadError: (error as Error).message });
-    }
-  },
+  bootstrap: () => bootstrapRequest ??= loadWorkspace().finally(() => { bootstrapRequest = undefined; }),
 
   createProject: (name) => manage(async () => {
     name = nameOf(name);

@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type DevEnvironment, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
@@ -9,6 +9,40 @@ import tailwindcss from '@tailwindcss/vite';
 const apiPort = Number.parseInt(process.env.H3_API_PORT ?? '', 10) || 8787;
 const apiTarget = `http://127.0.0.1:${apiPort}`;
 
+// Transform the same module graph the browser will load, including styles and optimized dependencies.
+// Vite caches the results for the browser. A missing or broken dependency rejects the probe.
+async function prepareFrontend(client: DevEnvironment) {
+  const visited = new Set<string>();
+  async function prepare(url: string): Promise<void> {
+    if (visited.has(url)) return;
+    visited.add(url);
+    const result = await client.transformRequest(url);
+    if (!result) throw new Error(`无法加载界面模块 ${url}`);
+    const module = await client.moduleGraph.getModuleByUrl(url);
+    if (module) {
+      // File-only entries include Tailwind's watch globs. Vite doesn't serve them as modules.
+      const imports = [...module.importedModules].filter((dep) => dep.type !== 'asset');
+      await Promise.all(imports.map((dep) => prepare(dep.url)));
+    }
+  }
+  await prepare('/src/main.tsx');
+}
+
+const frontendReadiness: Plugin = {
+  name: 'h3-frontend-readiness',
+  configureServer(server) {
+    server.middlewares.use('/__h3/frontend-ready', async (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        await prepareFrontend(server.environments.client);
+        res.writeHead(204).end();
+      } catch (error) {
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' }).end(String(error));
+      }
+    });
+  },
+};
+
 export default defineConfig({
   /**
    * 显式指定根目录。
@@ -17,7 +51,7 @@ export default defineConfig({
    * import.meta.dirname 让配置无论从哪个目录被加载都指向 apps/web。
    */
   root: import.meta.dirname,
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), frontendReadiness],
   server: {
     host: '127.0.0.1',
     port: 5173,

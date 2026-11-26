@@ -4,10 +4,41 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>MiniMax H3 Agent — 视频生成工作流</title>
+    <style>
+      #startup {
+        position: fixed; inset: 0; display: grid; place-content: center; justify-items: center;
+        background: #171717; color: #e8e8e8; font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      #startup button { color: #c7baf4; background: transparent; border: 0; text-decoration: underline; cursor: pointer; }
+      #root:not(:empty) + #startup { display: none; }
+    </style>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0e14'/%3E%3Cpath d='M9 22V10h3.2v4.6h7.6V10H23v12h-3.2v-4.8h-7.6V22z' fill='%236ee7ff'/%3E%3C/svg%3E" />
   </head>
   <body>
     <div id="root"></div>
+    <section id="startup" aria-label="MiniMax H3">
+      <p id="startup-status" role="status">正在打开工作区…</p>
+      <button type="button" onclick="location.reload()">重试</button>
+    </section>
+    <script>
+      // 模块加载失败时 React 还没有挂载，提示和重试由 HTML 自己处理。
+      let startupFailed = false;
+      window.addEventListener('error', (event) => {
+        const moduleFailed = event.target instanceof HTMLScriptElement && event.target.type === 'module';
+        const evaluationFailed = event instanceof ErrorEvent && event.filename?.startsWith(location.origin + '/');
+        const root = document.getElementById('root');
+        if ((!moduleFailed && !evaluationFailed) || startupFailed || root.hasChildNodes()) return;
+        startupFailed = true;
+        const status = document.getElementById('startup-status');
+        // 重新导航才能重新请求已失败的模块；刷新后的页面只提供手动重试。
+        if (performance.getEntriesByType('navigation')[0]?.type === 'navigate') {
+          status.textContent = '界面资源加载失败，正在重试…';
+          setTimeout(() => { if (!root.hasChildNodes()) location.reload(); }, 700);
+        } else {
+          status.textContent = '界面资源加载失败。请确认启动器仍在运行，然后重试。';
+        }
+      }, true);
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

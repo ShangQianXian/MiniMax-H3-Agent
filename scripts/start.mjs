@@ -258,15 +258,18 @@ async function main() {
     { H3_API_PORT: String(apiPort) }, join(ROOT, 'apps/web'));
   log('等待界面和本地服务就绪…');
   const deadline = Date.now() + 45_000;
+  let frontendError = '';
   while (!shuttingDown && Date.now() < deadline) {
     try {
-      const [web, api] = await Promise.all([
+      const [web, api, frontend] = await Promise.all([
         fetch(url, { signal: AbortSignal.timeout(1500) }),
         fetch(`${url}/api/health`, { signal: AbortSignal.timeout(1500) }),
+        fetch(`${url}/__h3/frontend-ready`, { signal: AbortSignal.timeout(10_000) }),
       ]);
       const html = await web.text();
       const health = await api.json();
-      if (web.ok && html.includes('id="root"') && api.ok && health.ok) {
+      frontendError = await frontend.text();
+      if (!shuttingDown && web.ok && html.includes('id="root"') && api.ok && health.ok && frontend.status === 204) {
         updateRuntime({ state: 'ready', mock: health.mock });
         log(`✓ 服务就绪（${health.mock ? '模拟模式' : '真实接口'}）\nWebUI ${url}\n停止：控制窗口「停止」 / node scripts/start.mjs --stop / Ctrl+C`);
         if (!has('--no-open')) openBrowser(url);
@@ -275,7 +278,7 @@ async function main() {
     } catch { /* services are still starting */ }
     await delay(300);
   }
-  if (!shuttingDown) throw new Error('启动超时，已停止本次服务。请查看日志并重试。');
+  if (!shuttingDown) throw new Error(`启动超时，已停止本次服务。${frontendError || '请查看日志并重试。'}`);
 }
 
 main().catch(async (error) => {

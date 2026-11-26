@@ -93,10 +93,12 @@ describe('完整生命周期', () => {
     state = snapshot();
   });
   it('界面、后端、代理全部就绪后才标记 ready', async () => {
-    const [web, api, proxy] = await Promise.all([
+    const [web, api, proxy, frontend] = await Promise.all([
       fetch(state.url), fetch(`http://127.0.0.1:${state.apiPort}/api/health`), fetch(`${state.url}/api/health`),
+      fetch(`${state.url}/__h3/frontend-ready`),
     ]);
     expect(await web.text()).toContain('<div id="root">');
+    expect(frontend.status).toBe(204);
     expect((await api.json()).ok).toBe(true);
     expect(await proxy.json()).toMatchObject({ ok: true, mock: true });
     expect(state.pid).toBe(launcher.pid);
